@@ -381,15 +381,9 @@ py::dict vec_log(VecEnv& ve) {
     return result;
 }
 
-void vec_close(VecEnv& ve) {
-    static_vec_close(ve.vec);
-    ve.vec = nullptr;
-}
-
-std::unique_ptr<PuffeRL> create_pufferl(py::dict args) {
+static HypersT parse_hypers(py::dict args) {
     py::dict train_kwargs = args["train"].cast<py::dict>();
     py::dict vec_kwargs = args["vec"].cast<py::dict>();
-    py::dict env_kwargs = args["env"].cast<py::dict>();
     py::dict policy_kwargs = args["policy"].cast<py::dict>();
 
     HypersT hypers;
@@ -441,6 +435,18 @@ std::unique_ptr<PuffeRL> create_pufferl(py::dict args) {
     hypers.nccl_id = args["nccl_id"].cast<std::string>();
     // Seed
     hypers.seed = get_config(args, "seed");
+    return hypers;
+}
+
+void vec_close(VecEnv& ve) {
+    static_vec_close(ve.vec);
+    ve.vec = nullptr;
+}
+
+std::unique_ptr<PuffeRL> create_pufferl(py::dict args) {
+    py::dict vec_kwargs = args["vec"].cast<py::dict>();
+    py::dict env_kwargs = args["env"].cast<py::dict>();
+    HypersT hypers = parse_hypers(args);
 
     int device_count = 0;
     cudaGetDeviceCount(&device_count);
@@ -461,6 +467,108 @@ std::unique_ptr<PuffeRL> create_pufferl(py::dict args) {
     }
 
     return pufferl;
+}
+
+static int py_attr_int(py::object obj, const char* name) {
+    return py::getattr(obj, name).cast<int>();
+}
+
+static long long py_attr_ll(py::object obj, const char* name) {
+    return py::getattr(obj, name).cast<long long>();
+}
+
+std::unique_ptr<PuffeRL> create_external_pufferl(py::dict args, py::object external_vec) {
+    py::dict vec_kwargs = args["vec"].cast<py::dict>();
+    py::dict env_kwargs = args["env"].cast<py::dict>();
+    HypersT hypers = parse_hypers(args);
+
+    ExternalVecSpec spec;
+    spec.total_agents = py_attr_int(external_vec, "total_agents");
+    spec.num_buffers = hypers.num_buffers;
+    spec.obs_size = py_attr_int(external_vec, "obs_size");
+    spec.num_atns = py_attr_int(external_vec, "num_atns");
+    spec.action_mask_size = py::hasattr(external_vec, "action_mask_size")
+        ? py_attr_int(external_vec, "action_mask_size") : 0;
+    spec.act_sizes = py::getattr(external_vec, "act_sizes").cast<std::vector<int>>();
+    spec.gpu_observations = (void*)py_attr_ll(external_vec, "gpu_obs_ptr");
+    spec.gpu_rewards = (float*)py_attr_ll(external_vec, "gpu_rewards_ptr");
+    spec.gpu_terminals = (float*)py_attr_ll(external_vec, "gpu_terminals_ptr");
+    spec.gpu_action_mask = py::hasattr(external_vec, "gpu_action_mask_ptr")
+        ? (unsigned char*)py_attr_ll(external_vec, "gpu_action_mask_ptr") : NULL;
+
+    if (hypers.total_agents != spec.total_agents) {
+        throw std::runtime_error("args['vec']['total_agents'] must match external_vec.total_agents");
+    }
+    if (py::getattr(external_vec, "obs_dtype").cast<std::string>() != std::string(get_obs_dtype())) {
+        throw std::runtime_error("external observation dtype does not match compiled env metadata");
+    }
+    if ((size_t)py_attr_int(external_vec, "obs_elem_size") != get_obs_elem_size()) {
+        throw std::runtime_error("external observation element size does not match compiled env metadata");
+    }
+    int device_count = 0;
+    cudaGetDeviceCount(&device_count);
+    assert(device_count > 0 && "CUDA is not available");
+
+    std::string env_name = args["env_name"].cast<std::string>();
+    Dict* vec_dict = py_dict_to_c_dict(vec_kwargs.cast<py::dict>());
+    Dict* env_dict = py_dict_to_c_dict(env_kwargs.cast<py::dict>());
+
+    std::unique_ptr<PuffeRL> pufferl;
+    {
+        pybind11::gil_scoped_release no_gil;
+        pufferl = create_external_pufferl_impl(hypers, env_name, vec_dict, env_dict, spec);
+    }
+
+    if (!pufferl) {
+        throw std::runtime_error("CUDA OOM: failed to allocate external training buffers");
+    }
+
+    return pufferl;
+}
+
+void external_rollouts(pybind11::object pufferl_obj, pybind11::object step_callback) {
+    PuffeRL& pufferl = pufferl_obj.cast<PuffeRL&>();
+    if (pufferl.vec == NULL || !pufferl.vec->external) {
+        throw std::runtime_error("external_rollouts requires a PuffeRL created by create_external_pufferl");
+    }
+
+    double rollout_t0 = wall_clock();
+    if (pufferl.hypers.reset_state) {
+        pybind11::gil_scoped_release no_gil;
+        for (int i = 0; i < pufferl.hypers.num_buffers; i++) {
+            puf_zero(&pufferl.buffer_states[i], pufferl.default_stream);
+        }
+        for (int b = 0; b < pufferl.num_frozen_banks; b++) {
+            for (int i = 0; i < pufferl.hypers.num_buffers; i++) {
+                puf_zero(&pufferl.frozen_banks[b].buffer_states[i], pufferl.default_stream);
+            }
+        }
+        cudaStreamSynchronize(pufferl.default_stream);
+    }
+
+    for (int t = 0; t < pufferl.hypers.horizon; t++) {
+        double gpu_t0 = wall_clock();
+        {
+            pybind11::gil_scoped_release no_gil;
+            for (int buf = 0; buf < pufferl.hypers.num_buffers; buf++) {
+                tl_stream = pufferl.streams[buf];
+                net_callback_wrapper(&pufferl, buf, t);
+            }
+            for (int buf = 0; buf < pufferl.hypers.num_buffers; buf++) {
+                cudaStreamSynchronize(pufferl.streams[buf]);
+            }
+        }
+        double gpu_t1 = wall_clock();
+        pufferl.profile.accum[PROF_EVAL_GPU] += (float)((gpu_t1 - gpu_t0) * 1000.0);
+
+        double env_t0 = wall_clock();
+        step_callback((long long)pufferl.env.actions.data);
+        double env_t1 = wall_clock();
+        pufferl.profile.accum[PROF_EVAL_ENV] += (float)((env_t1 - env_t0) * 1000.0);
+    }
+
+    pufferl.profile.accum[PROF_ROLLOUT] += (float)((wall_clock() - rollout_t0) * 1000.0);
+    pufferl.global_step += pufferl.hypers.horizon * pufferl.hypers.total_agents;
 }
 
 PYBIND11_MODULE(_C, m) {
@@ -515,6 +623,7 @@ PYBIND11_MODULE(_C, m) {
     m.def("eval_log", &puf_eval_log);
     m.def("render", &render);
     m.def("rollouts", &rollouts);
+    m.def("external_rollouts", &external_rollouts);
     m.def("train", &train);
     m.def("close", &puf_close);
     m.def("save_weights", &save_weights);
@@ -594,6 +703,7 @@ PYBIND11_MODULE(_C, m) {
     });
     m.def("puff_advantage", &py_puff_advantage);
     m.def("create_vec", &create_vec, py::arg("args"), py::arg("gpu") = 1);
+    m.def("create_external_pufferl", &create_external_pufferl);
     py::class_<VecEnv, std::unique_ptr<VecEnv>>(m, "VecEnv")
         .def_readonly("total_agents",  &VecEnv::total_agents)
         .def_readonly("obs_size",      &VecEnv::obs_size)
@@ -626,6 +736,9 @@ PYBIND11_MODULE(_C, m) {
         .def_readonly("epoch", &PuffeRL::epoch)
         .def_readonly("global_step", &PuffeRL::global_step)
         .def_readonly("last_log_time", &PuffeRL::last_log_time)
+        .def_property_readonly("external_actions_ptr", [](PuffeRL& self) {
+            return (long long)self.env.actions.data;
+        })
         .def("num_params", [](PuffeRL& self) -> int64_t {
             return numel(self.master_weights.shape);
         });

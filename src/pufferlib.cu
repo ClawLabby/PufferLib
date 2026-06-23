@@ -238,6 +238,19 @@ struct EnvBuf {
     ByteTensor action_mask; // (total_agents, mask_size); .data=nullptr when env opts out
 };
 
+struct ExternalVecSpec {
+    int total_agents;
+    int num_buffers;
+    int obs_size;
+    int num_atns;
+    int action_mask_size;
+    std::vector<int> act_sizes;
+    void* gpu_observations;
+    float* gpu_rewards;
+    float* gpu_terminals;
+    unsigned char* gpu_action_mask;
+};
+
 StaticVec* create_environments(int num_buffers, int total_agents,
         const std::string& env_name, Dict* vec_kwargs, Dict* env_kwargs, EnvBuf& env) {
     StaticVec* vec = create_static_vec(total_agents, num_buffers, 1, vec_kwargs, env_kwargs);
@@ -251,6 +264,64 @@ StaticVec* create_environments(int num_buffers, int total_agents,
     if (vec->action_mask_size > 0) {
         env.action_mask = { .data = vec->gpu_action_mask,
                             .shape = {total_agents, vec->action_mask_size} };
+    } else {
+        env.action_mask = { .data = nullptr, .shape = {0} };
+    }
+    return vec;
+}
+
+StaticVec* create_external_environments(const ExternalVecSpec& spec, EnvBuf& env) {
+    if (spec.total_agents <= 0) {
+        throw std::runtime_error("external vector total_agents must be positive");
+    }
+    if (spec.num_buffers <= 0 || spec.total_agents % spec.num_buffers != 0) {
+        throw std::runtime_error("external vector total_agents must be divisible by num_buffers");
+    }
+    if (spec.gpu_observations == NULL || spec.gpu_rewards == NULL || spec.gpu_terminals == NULL) {
+        throw std::runtime_error("external vector requires non-null CUDA observation, reward, and terminal pointers");
+    }
+    if ((int)spec.act_sizes.size() != spec.num_atns) {
+        throw std::runtime_error("external act_sizes length must match num_atns");
+    }
+    if (spec.action_mask_size > 0 && spec.gpu_action_mask == NULL) {
+        throw std::runtime_error("external action_mask_size is positive but gpu_action_mask pointer is null");
+    }
+
+    StaticVec* vec = (StaticVec*)calloc(1, sizeof(StaticVec));
+    vec->total_agents = spec.total_agents;
+    vec->buffers = spec.num_buffers;
+    vec->agents_per_buffer = spec.total_agents / spec.num_buffers;
+    vec->obs_size = spec.obs_size;
+    vec->num_atns = spec.num_atns;
+    vec->action_mask_size = spec.action_mask_size;
+    vec->gpu = 1;
+    vec->owns_buffers = 0;
+    vec->external = 1;
+    vec->gpu_observations = spec.gpu_observations;
+    vec->gpu_rewards = spec.gpu_rewards;
+    vec->gpu_terminals = spec.gpu_terminals;
+    vec->gpu_action_mask = spec.gpu_action_mask;
+    vec->observations = spec.gpu_observations;
+    vec->rewards = spec.gpu_rewards;
+    vec->terminals = spec.gpu_terminals;
+    vec->action_mask = spec.gpu_action_mask;
+    vec->buffer_env_starts = (int*)calloc(spec.num_buffers, sizeof(int));
+    vec->buffer_env_counts = (int*)calloc(spec.num_buffers, sizeof(int));
+    vec->streams = (cudaStream_t*)calloc(spec.num_buffers, sizeof(cudaStream_t));
+    cudaMalloc((void**)&vec->gpu_actions, (size_t)spec.total_agents * spec.num_atns * sizeof(float));
+    cudaMemset(vec->gpu_actions, 0, (size_t)spec.total_agents * spec.num_atns * sizeof(float));
+    vec->actions = vec->gpu_actions;
+
+    env.obs = {
+        .data = (decltype(env.obs.data))vec->gpu_observations,
+        .shape = {spec.total_agents, spec.obs_size},
+    };
+    env.actions = { .data = (float*)vec->gpu_actions, .shape = {spec.total_agents, spec.num_atns} };
+    env.rewards = { .data = (float*)vec->gpu_rewards, .shape = {spec.total_agents} };
+    env.terminals = { .data = (float*)vec->gpu_terminals, .shape = {spec.total_agents} };
+    if (spec.action_mask_size > 0) {
+        env.action_mask = { .data = spec.gpu_action_mask,
+                            .shape = {spec.total_agents, spec.action_mask_size} };
     } else {
         env.action_mask = { .data = nullptr, .shape = {0} };
     }
@@ -1903,8 +1974,9 @@ extern "C" int pufferl_num_envs(PuffeRL* pufferl) {
     return pufferl->vec->size;
 }
 
-std::unique_ptr<PuffeRL> create_pufferl_impl(HypersT& hypers,
-        const std::string& env_name, Dict* vec_kwargs, Dict* env_kwargs) {
+std::unique_ptr<PuffeRL> create_pufferl_impl_common(HypersT& hypers,
+        const std::string& env_name, Dict* vec_kwargs, Dict* env_kwargs,
+        const ExternalVecSpec* external_spec) {
     auto pufferl = std::make_unique<PuffeRL>();
     pufferl->hypers = hypers;
     pufferl->nccl_comm = nullptr;
@@ -1927,14 +1999,27 @@ std::unique_ptr<PuffeRL> create_pufferl_impl(HypersT& hypers,
     pufferl->seed = seed;
 
     // Load environment first to get input_size and action info from env
-    // Create environments and set up action sizes
-    StaticVec* vec = create_environments(hypers.num_buffers, hypers.total_agents,
-        env_name, vec_kwargs, env_kwargs, pufferl->env);
+    // Create environments and set up action sizes. External vectors borrow
+    // caller-owned CUDA obs/reward/terminal buffers and allocate only actions.
+    StaticVec* vec;
+    if (external_spec != NULL) {
+        vec = create_external_environments(*external_spec, pufferl->env);
+    } else {
+        vec = create_environments(hypers.num_buffers, hypers.total_agents,
+            env_name, vec_kwargs, env_kwargs, pufferl->env);
+    }
     pufferl->vec = vec;
 
     // Sanity check action space
     int num_action_heads = pufferl->env.actions.shape[1];
-    int* raw_act_sizes = get_act_sizes();  // CPU int32 pointer from env
+    std::vector<int> external_act_sizes;
+    const int* raw_act_sizes;
+    if (external_spec != NULL) {
+        external_act_sizes = external_spec->act_sizes;
+        raw_act_sizes = external_act_sizes.data();
+    } else {
+        raw_act_sizes = get_act_sizes();  // CPU int32 pointer from env
+    }
     int act_n = 0;
     int num_continuous = 0;
     int num_discrete = 0;
@@ -2178,9 +2263,11 @@ std::unique_ptr<PuffeRL> create_pufferl_impl(HypersT& hypers,
         }
     }
 
-    create_static_threads(vec, hypers.num_threads, horizon, pufferl.get(),
-        net_callback_wrapper, thread_init_wrapper);
-    static_vec_reset(vec);
+    if (!vec->external) {
+        create_static_threads(vec, hypers.num_threads, horizon, pufferl.get(),
+            net_callback_wrapper, thread_init_wrapper);
+        static_vec_reset(vec);
+    }
 
     if (hypers.profile) {
         cudaDeviceSynchronize();
@@ -2195,15 +2282,32 @@ std::unique_ptr<PuffeRL> create_pufferl_impl(HypersT& hypers,
     return pufferl;
 }
 
+std::unique_ptr<PuffeRL> create_pufferl_impl(HypersT& hypers,
+        const std::string& env_name, Dict* vec_kwargs, Dict* env_kwargs) {
+    return create_pufferl_impl_common(hypers, env_name, vec_kwargs, env_kwargs, NULL);
+}
+
+std::unique_ptr<PuffeRL> create_external_pufferl_impl(HypersT& hypers,
+        const std::string& env_name, Dict* vec_kwargs, Dict* env_kwargs,
+        const ExternalVecSpec& external_spec) {
+    return create_pufferl_impl_common(hypers, env_name, vec_kwargs, env_kwargs, &external_spec);
+}
+
 void close_impl(PuffeRL& pufferl) {
     cudaDeviceSynchronize();
     if (pufferl.hypers.profile) {
         cudaProfilerStop();
     }
 
-    cudaGraphExecDestroy(pufferl.train_cudagraph);
-    for (int i = 0; i < pufferl.hypers.horizon * pufferl.hypers.num_buffers; i++) {
-        cudaGraphExecDestroy(pufferl.fused_rollout_cudagraphs[i]);
+    if (pufferl.train_cudagraph != NULL) {
+        cudaGraphExecDestroy(pufferl.train_cudagraph);
+    }
+    if (pufferl.fused_rollout_cudagraphs != NULL) {
+        for (int i = 0; i < pufferl.hypers.horizon * pufferl.hypers.num_buffers; i++) {
+            if (pufferl.fused_rollout_cudagraphs[i] != NULL) {
+                cudaGraphExecDestroy(pufferl.fused_rollout_cudagraphs[i]);
+            }
+        }
     }
 
     policy_weights_free(&pufferl.policy, &pufferl.weights);

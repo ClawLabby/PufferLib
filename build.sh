@@ -76,6 +76,16 @@ CLANG_WARN=(
     -Wno-error=array-parameter
 )
 
+if [[ "${CC:-}" == *gcc* ]]; then
+    CLANG_WARN=(
+        -Wall
+        -Werror=incompatible-pointer-types
+        -Werror=return-type
+        -Wno-error=array-parameter
+    )
+    OMP_LIB=-lgomp
+fi
+
 download() {
     local name=$1 url=$2
     [ -d "$name" ] && return

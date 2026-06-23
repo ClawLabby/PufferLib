@@ -94,6 +94,8 @@ typedef struct StaticVec {
     int num_atns;
     int action_mask_size;        // 0 unless env defines MY_ACTION_MASK
     int gpu;
+    int owns_buffers;
+    int external;
     // Optional permutation: agent_perm[slot] = physical agent index in global buffers.
     // NULL = identity (current behavior). Only valid when env defines MY_USES_PERM.
     int* agent_perm;
@@ -407,6 +409,8 @@ StaticVec* create_static_vec(int total_agents, int num_buffers, int gpu, Dict* v
     vec->obs_size = OBS_SIZE;
     vec->num_atns = NUM_ATNS;
     vec->gpu = gpu;
+    vec->owns_buffers = 1;
+    vec->external = 0;
 
     vec->buffer_env_starts = (int*)calloc(num_buffers, sizeof(int));
     vec->buffer_env_counts = (int*)calloc(num_buffers, sizeof(int));
@@ -617,13 +621,15 @@ void static_vec_close(StaticVec* vec) {
         }
     }
 
-    for (int i = 0; i < vec->size; i++) {
-        Env* env = &envs[i];
-        c_close(env);
-    }
+    if (!vec->external) {
+        for (int i = 0; i < vec->size; i++) {
+            Env* env = &envs[i];
+            c_close(env);
+        }
 
-    my_vec_close(envs);
-    free(vec->envs);
+        my_vec_close(envs);
+        free(vec->envs);
+    }
     if (vec->threading != NULL) {
         free(vec->threading->buffer_states);
         free(vec->threading->threads);
@@ -633,28 +639,33 @@ void static_vec_close(StaticVec* vec) {
     free(vec->buffer_env_starts);
     free(vec->buffer_env_counts);
 
-    if (vec->gpu) {
+    if (vec->owns_buffers) {
+        if (vec->gpu) {
+            cudaDeviceSynchronize();
+            cudaFree(vec->gpu_observations);
+            cudaFree(vec->gpu_actions);
+            cudaFree(vec->gpu_rewards);
+            cudaFree(vec->gpu_terminals);
+            cudaFreeHost(vec->observations);
+            cudaFreeHost(vec->actions);
+            cudaFreeHost(vec->rewards);
+            cudaFreeHost(vec->terminals);
+#ifdef MY_ACTION_MASK
+            cudaFree(vec->gpu_action_mask);
+            cudaFreeHost(vec->action_mask);
+#endif
+        } else {
+            free(vec->observations);
+            free(vec->actions);
+            free(vec->rewards);
+            free(vec->terminals);
+#ifdef MY_ACTION_MASK
+            free(vec->action_mask);
+#endif
+        }
+    } else if (vec->external) {
         cudaDeviceSynchronize();
-        cudaFree(vec->gpu_observations);
         cudaFree(vec->gpu_actions);
-        cudaFree(vec->gpu_rewards);
-        cudaFree(vec->gpu_terminals);
-        cudaFreeHost(vec->observations);
-        cudaFreeHost(vec->actions);
-        cudaFreeHost(vec->rewards);
-        cudaFreeHost(vec->terminals);
-#ifdef MY_ACTION_MASK
-        cudaFree(vec->gpu_action_mask);
-        cudaFreeHost(vec->action_mask);
-#endif
-    } else {
-        free(vec->observations);
-        free(vec->actions);
-        free(vec->rewards);
-        free(vec->terminals);
-#ifdef MY_ACTION_MASK
-        free(vec->action_mask);
-#endif
     }
 
     free(vec->streams);
@@ -712,6 +723,9 @@ void static_vec_eval_log(StaticVec* vec, Dict* out) {
 void static_vec_read_profile(StaticVec* vec, float out[NUM_EVAL_PROF]) {
     StaticThreading* threading = vec->threading;
     memset(out, 0, NUM_EVAL_PROF * sizeof(float));
+    if (threading == NULL) {
+        return;
+    }
     for (int buf = 0; buf < threading->num_buffers; buf++) {
         float* src = &threading->accum[buf * NUM_EVAL_PROF];
         for (int i = 0; i < NUM_EVAL_PROF; i++) {
